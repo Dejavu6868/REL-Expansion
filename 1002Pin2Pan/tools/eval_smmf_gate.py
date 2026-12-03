@@ -14,6 +14,13 @@ once per zone, and scores the result.
   prediction only outside the middle row. The middle row runs native and is the only source
   inside it. ``--middle-height H`` makes the middle windows H rows tall, centred.
 * ``--whole-scale S``: every row on the panorama resized by S (the control).
+* ``--score-at-scale`` (with ``--whole-scale``): the fused scores stay at the resized size and are
+  compared with labels resized to it (INTER_NEAREST), instead of being resized back to 2048x4096.
+  Same windows and fusion, less work per panorama; the fast test for screening checkpoints.
+
+``--x-root`` reads X from another folder of the same layout, e.g. the REL+ v3.1new cache of
+``build_supervised_pano_cache.py`` (its v3_1new marker is required); pass the new checkpoint's
+sha256 with ``--expected-sha256``.
 
 The gate is unchanged: each window picks its own branch. A forward hook on ``backbone.Gate``
 counts the choices per zone and row. Scores are SMMF's own 13-class metric (its
@@ -33,6 +40,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+import relplus_variant as rv
 from eval_pano_transfer import EIGHT_CLASS_NAMES, elevation_band_confusions
 
 CLASS_NAMES = ["beam", "board", "bookcase", "ceiling", "chair", "clutter", "column", "door",
@@ -164,9 +172,9 @@ def row_runs(mask):
     return edges.reshape(-1, 2).tolist()
 
 
-def zone_scores(segmentor, config, zone_spec, image, modal_x, lat, device):
-    """One call of the original SMMF fusion; exp(logit) sums at the panorama size."""
-    height, width = image.shape[:2]
+def zone_scores(segmentor, config, zone_spec, image, modal_x, lat, device, output_size=None):
+    """One call of the original SMMF fusion; exp(logit) sums at the panorama size, or at ``output_size``."""
+    height, width = output_size or image.shape[:2]
     scale = zone_spec["scale"]
     if scale != 1:
         image = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_LINEAR)
@@ -180,18 +188,25 @@ def zone_scores(segmentor, config, zone_spec, image, modal_x, lat, device):
     )
 
 
-def fused_scores(segmentor, config, plan, image, modal_x, lat, device, gate_log, gate_counts):
-    """Each panorama row from its own zone; gate choices counted per zone and window row."""
+def fused_scores(segmentor, config, plan, image, modal_x, lat, device, gate_log, gate_counts, output_size=None):
+    """Each panorama row from its own zone; gate choices counted per zone and window row.
+
+    With ``output_size`` the plan's single zone is returned at that size.
+    """
+    if output_size is not None and len(plan) != 1:
+        raise ValueError("output_size needs a one-zone plan")
     fused = None
     for zone_spec, counts in zip(plan, gate_counts):
         gate_log.clear()
-        scores = zone_scores(segmentor, config, zone_spec, image, modal_x, lat, device)
+        scores = zone_scores(segmentor, config, zone_spec, image, modal_x, lat, device, output_size)
         columns = len(zone_spec["columns"])
         if len(gate_log) != len(zone_spec["rows"]) * columns:
             raise RuntimeError("{} zone ran {} windows, expected {}".format(
                 zone_spec["name"], len(gate_log), len(zone_spec["rows"]) * columns))
         for index, choice in enumerate(gate_log):
             counts[index // columns, choice] += 1
+        if output_size is not None:
+            return scores
         if fused is None:
             fused = np.zeros_like(scores)
         keep = zone_spec["keep"]
@@ -240,11 +255,11 @@ def build_network(smmf, stride_rate):
     return network
 
 
-def data_setting(root):
+def data_setting(root, x_root=None):
     return {
         "rgb_root": str(root / "image"), "rgb_format": "_rgb.png",
         "gt_root": str(root / "label"), "gt_format": "_semantic.png", "transform_gt": True,
-        "x_root": str(root / "rle"), "x_format": "_hha.png", "x_single_channel": False,
+        "x_root": str(x_root or root / "rle"), "x_format": "_hha.png", "x_single_channel": False,
         "regions_root": "", "regions_format": "", "lw_root": "", "lw_format": "",
         "train_source": str(root / "fold1_train.txt"), "eval_source": str(root / "fold1_test.txt"),
         "class_names": CLASS_NAMES,
@@ -256,6 +271,8 @@ def main():
     parser.add_argument("--smmf-root", required=True, type=Path, help="original Pano_MA_Seg folder")
     parser.add_argument("--data-root", required=True, type=Path, help="datasets/Stanford2D3DPano")
     parser.add_argument("--checkpoint", required=True, type=Path)
+    parser.add_argument("--x-root", type=Path, default=None,
+                        help="X folder (default <data-root>/rle); a REL+ cache's X folder needs its v3_1new marker")
     parser.add_argument("--expected-sha256", default=EXPECTED_SHA256)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--stride-rate", type=float, default=2 / 3)
@@ -264,14 +281,25 @@ def main():
     parser.add_argument("--polar-scale", type=float, default=None)
     parser.add_argument("--middle-height", type=int, default=None)
     parser.add_argument("--whole-scale", type=float, default=None)
+    parser.add_argument("--score-at-scale", action="store_true",
+                        help="with --whole-scale: score at the resized size, labels resized INTER_NEAREST")
     parser.add_argument("--limit", type=int, default=None, help="smoke runs only")
     parser.add_argument("--device", default="cuda:0")
     args = parser.parse_args()
     for name in ("smmf_root", "data_root", "checkpoint", "output"):  # inference runs from --output
         setattr(args, name, getattr(args, name).resolve())
+    marker = None
+    if args.x_root is not None:
+        args.x_root = args.x_root.resolve()
+        marker = rv.read_marker(args.x_root.parent)
+        if marker is None or marker["variant"] != "v3_1new":
+            parser.error("--x-root {} has no v3_1new marker in its parent".format(args.x_root))
 
+    if args.score_at_scale and not args.whole_scale:
+        parser.error("--score-at-scale needs --whole-scale")
     plan = zone_plan(2048, 4096, args.rows, args.pad, args.stride_rate, args.polar_scale,
                      args.middle_height, args.whole_scale)
+    score_size = tuple(plan[0]["input_size"]) if args.score_at_scale else None
     output = args.output
     if output.exists() and any(output.iterdir()):
         raise FileExistsError("{} is not empty; refusing to overwrite".format(output))
@@ -294,7 +322,7 @@ def main():
         lambda module, inputs, weight: gate_log.append(int(weight.argmax(1)[0]))
     )
 
-    dataset = smmf["RGBXDataset"](data_setting(args.data_root), "val", smmf["ValPre"]())
+    dataset = smmf["RGBXDataset"](data_setting(args.data_root, args.x_root), "val", smmf["ValPre"]())
     dataset._file_names = dataset._file_names[: args.limit]
     segmentor = smmf["Evaluator"](dataset, config.num_classes, config.norm_mean, config.norm_std, network,
                                   config.eval_scale_array, config.eval_flip, [args.device])
@@ -313,7 +341,9 @@ def main():
             if sample["data"].shape[:2] != (2048, 4096) or label.shape != (2048, 4096):
                 raise ValueError("{} is not 2048x4096".format(sample["fn"]))
             scores = fused_scores(segmentor, config, plan, sample["data"], sample["modal_x"], sample["lat"],
-                                  args.device, gate_log, gate_counts)
+                                  args.device, gate_log, gate_counts, score_size)
+            if score_size is not None:
+                label = cv2.resize(label, score_size[::-1], interpolation=cv2.INTER_NEAREST)
             for key, prediction in (("13", scores.argmax(2)), ("8pred", eight[scores[:, :, eight].argmax(2)])):
                 confusion = elevation_band_confusions(config.num_classes, prediction, label, smmf["hist_info"])
                 bands[key] = confusion if bands[key] is None else bands[key] + confusion
@@ -337,9 +367,12 @@ def main():
         "torch_version": torch.__version__,
         "config": dict({key: getattr(config, key) for key in EVAL_CONFIG}, eval_stride_rate=args.stride_rate),
         "data_root": str(args.data_root),
+        "x_root": str(args.x_root or args.data_root / "rle"),
+        "relplus_marker": marker,
         "panoramas": len(names),
         "first_panoramas": names[:3],
         "panorama_size": [2048, 4096],
+        "score_size": list(score_size or (2048, 4096)),
         "zones": [
             {
                 "name": z["name"], "scale": z["scale"], "input_size": z["input_size"], "window_size": list(z["crop"]),
@@ -355,7 +388,7 @@ def main():
         "freq_iou_percent": 100 * float(freq_iou),
         "mean_pixel_accuracy_percent": 100 * float(mean_pixel_acc),
         "per_class_iou_percent": dict(zip(CLASS_NAMES, (100 * iou).round(3).tolist())),
-        "reported_smmf_mIoU_13_percent": REPORTED_MIOU_PERCENT,
+        "reported_smmf_mIoU_13_percent": REPORTED_MIOU_PERCENT if digest == EXPECTED_SHA256 else None,
         "seconds": round(time.time() - started),
     }
     (output / "metrics.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
