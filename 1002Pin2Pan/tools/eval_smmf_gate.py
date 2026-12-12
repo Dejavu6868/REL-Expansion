@@ -22,6 +22,12 @@ once per zone, and scores the result.
 ``build_supervised_pano_cache.py`` (its v3_1new marker is required); pass the new checkpoint's
 sha256 with ``--expected-sha256``.
 
+``--fold F`` scores the test split of fold F (``fold<F>_test.txt``). ``--rotation PITCH ROLL YAW`` is one of
+the 16 situations of the rotation test (``sga_rotation``): RGB is rotated with INTER_LINEAR and the label
+with INTER_NEAREST after loading, and ``--x-root`` must be a cache that ``build_supervised_pano_cache.py``
+built with the same ``--rotation`` (its marker is checked). The latitude input is not rotated: the network
+is not told about the tilt.
+
 The gate is unchanged: each window picks its own branch. A forward hook on ``backbone.Gate``
 counts the choices per zone and row. Scores are SMMF's own 13-class metric (its
 ``compute_score``), plus per-band confusions for the 13-class argmax and for the argmax over
@@ -41,6 +47,7 @@ import cv2
 import numpy as np
 
 import relplus_variant as rv
+import sga_rotation as sga
 from eval_pano_transfer import EIGHT_CLASS_NAMES, elevation_band_confusions
 
 CLASS_NAMES = ["beam", "board", "bookcase", "ceiling", "chair", "clutter", "column", "door",
@@ -255,13 +262,14 @@ def build_network(smmf, stride_rate):
     return network
 
 
-def data_setting(root, x_root=None):
+def data_setting(root, x_root=None, fold=1):
     return {
         "rgb_root": str(root / "image"), "rgb_format": "_rgb.png",
         "gt_root": str(root / "label"), "gt_format": "_semantic.png", "transform_gt": True,
         "x_root": str(x_root or root / "rle"), "x_format": "_hha.png", "x_single_channel": False,
         "regions_root": "", "regions_format": "", "lw_root": "", "lw_format": "",
-        "train_source": str(root / "fold1_train.txt"), "eval_source": str(root / "fold1_test.txt"),
+        "train_source": str(root / "fold{}_train.txt".format(fold)),
+        "eval_source": str(root / "fold{}_test.txt".format(fold)),
         "class_names": CLASS_NAMES,
     }
 
@@ -273,6 +281,8 @@ def main():
     parser.add_argument("--checkpoint", required=True, type=Path)
     parser.add_argument("--x-root", type=Path, default=None,
                         help="X folder (default <data-root>/rle); a REL+ cache's X folder needs its v3_1new marker")
+    parser.add_argument("--fold", type=int, default=1, choices=(1, 2, 3))
+    parser.add_argument("--rotation", type=int, nargs=3, default=[0, 0, 0], metavar=("PITCH", "ROLL", "YAW"))
     parser.add_argument("--expected-sha256", default=EXPECTED_SHA256)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--stride-rate", type=float, default=2 / 3)
@@ -292,8 +302,11 @@ def main():
     if args.x_root is not None:
         args.x_root = args.x_root.resolve()
         marker = rv.read_marker(args.x_root.parent)
-        if marker is None or marker["variant"] != "v3_1new":
-            parser.error("--x-root {} has no v3_1new marker in its parent".format(args.x_root))
+        if marker is None or marker["variant"] not in ("v3_1new", "rel"):
+            parser.error("--x-root {} has no v3_1new or rel marker in its parent".format(args.x_root))
+    rotation = sga.check_situation(args.rotation)
+    if tuple((marker or {}).get("rotation", (0, 0, 0))) != rotation:
+        parser.error("--rotation {} needs an --x-root built with the same rotation".format(rotation))
 
     if args.score_at_scale and not args.whole_scale:
         parser.error("--score-at-scale needs --whole-scale")
@@ -322,7 +335,7 @@ def main():
         lambda module, inputs, weight: gate_log.append(int(weight.argmax(1)[0]))
     )
 
-    dataset = smmf["RGBXDataset"](data_setting(args.data_root, args.x_root), "val", smmf["ValPre"]())
+    dataset = smmf["RGBXDataset"](data_setting(args.data_root, args.x_root, args.fold), "val", smmf["ValPre"]())
     dataset._file_names = dataset._file_names[: args.limit]
     segmentor = smmf["Evaluator"](dataset, config.num_classes, config.norm_mean, config.norm_std, network,
                                   config.eval_scale_array, config.eval_flip, [args.device])
@@ -332,6 +345,7 @@ def main():
     gate_counts = [np.zeros((len(z["rows"]), GATE_BRANCHES), dtype=np.int64) for z in plan]
     bands = {"13": None, "8pred": None}
     names = []
+    mapping = sga.source_map(2048, 4096, rotation)
     started = time.time()
     os.chdir(output)
     with torch.no_grad():
@@ -340,7 +354,11 @@ def main():
             label = sample["label"]
             if sample["data"].shape[:2] != (2048, 4096) or label.shape != (2048, 4096):
                 raise ValueError("{} is not 2048x4096".format(sample["fn"]))
-            scores = fused_scores(segmentor, config, plan, sample["data"], sample["modal_x"], sample["lat"],
+            image = sample["data"]
+            if rotation != (0, 0, 0):
+                image = sga.rotate(image, rotation, mapping, cv2.INTER_LINEAR)
+                label = sga.rotate(label, rotation, mapping, cv2.INTER_NEAREST)
+            scores = fused_scores(segmentor, config, plan, image, sample["modal_x"], sample["lat"],
                                   args.device, gate_log, gate_counts, score_size)
             if score_size is not None:
                 label = cv2.resize(label, score_size[::-1], interpolation=cv2.INTER_NEAREST)
@@ -367,6 +385,8 @@ def main():
         "torch_version": torch.__version__,
         "config": dict({key: getattr(config, key) for key in EVAL_CONFIG}, eval_stride_rate=args.stride_rate),
         "data_root": str(args.data_root),
+        "fold": args.fold,
+        "rotation_pitch_roll_yaw_deg": list(rotation),
         "x_root": str(args.x_root or args.data_root / "rle"),
         "relplus_marker": marker,
         "panoramas": len(names),

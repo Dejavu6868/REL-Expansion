@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Supervised panorama training (Stanford2D3D fold 1) with Max's original Pano_MA_Seg code, X = REL+ v3.1new.
+"""Supervised panorama training (Stanford2D3D, ``--fold`` 1, 2 or 3; default 1) with Max's original Pano_MA_Seg code, X = REL+ v3.1new.
 
 This is the recipe of the conference's RGB-REL-SMMF row (the gated checkpoint scored 67.367%), with
 only the X folder changed: gated CMX MiT-B2 + MLP decoder, Focal loss, AdamW lr 6e-5, poly 0.9 with
@@ -34,6 +34,7 @@ import relplus_variant as rv
 CLASS_NAMES = ["beam", "board", "bookcase", "ceiling", "chair", "clutter", "column", "door",
                "floor", "sofa", "table", "wall", "window"]
 FOLD1_COUNTS = (1040, 373)
+PANORAMAS = 1413  # every fold's train and test splits together
 # The Stanford values of every field the Matterport branch of config.py overrides or the Stanford branch sets.
 STANFORD_RECIPE = {
     "dataset_name": "Stanford2D3DPano",
@@ -101,9 +102,15 @@ def check_x_root(x_root, x_variant):
             x_root, found))
     if x_variant == "rel" and found is not None:
         raise ValueError("--x-variant rel but {} is marked {}".format(x_root, found))
+    if marker is not None and tuple(marker.get("rotation", (0, 0, 0))) != (0, 0, 0):
+        raise ValueError("{} is a rotated test cache, not a training cache".format(x_root))
 
 
-def check_files(setting):
+def split_size(path):
+    return sum(1 for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip())
+
+
+def check_files(setting, fold=1):
     """Every split panorama has its RGB, label and X file; returns the split sizes."""
     counts = []
     for split in (setting["train_source"], setting["eval_source"]):
@@ -114,13 +121,15 @@ def check_files(setting):
                 if not path.is_file():
                     raise FileNotFoundError(path)
         counts.append(len(names))
-    if tuple(counts) != FOLD1_COUNTS:
+    if fold == 1 and tuple(counts) != FOLD1_COUNTS:
         raise ValueError("fold 1 split sizes {} are not {}".format(counts, FOLD1_COUNTS))
+    if fold != 1 and sum(counts) != PANORAMAS:
+        raise ValueError("fold {} split sizes {} do not add up to {}".format(fold, counts, PANORAMAS))
     return counts
 
 
-def configure(config, data_root, x_root, output, pretrained, seed, smoke_iterations=None):
-    """Max's config with the Stanford fold-1 recipe and this run's paths."""
+def configure(config, data_root, x_root, output, pretrained, seed, smoke_iterations=None, fold=1):
+    """Max's config with the Stanford recipe, the fold's splits and this run's paths."""
     for key, value in EXPECTED_DEFAULTS.items():
         if config[key] != value:
             raise ValueError("Pano_MA_Seg config.py has {} = {}, expected {}".format(key, config[key], value))
@@ -131,8 +140,12 @@ def configure(config, data_root, x_root, output, pretrained, seed, smoke_iterati
     config.rgb_root_folder = str(data_root / "image")
     config.gt_root_folder = str(data_root / "label")
     config.x_root_folder = str(x_root)
-    config.train_source = str(data_root / "fold1_train.txt")
-    config.eval_source = str(data_root / "fold1_test.txt")
+    config.dataset_fold = fold
+    config.train_source = str(data_root / "fold{}_train.txt".format(fold))
+    config.eval_source = str(data_root / "fold{}_test.txt".format(fold))
+    if fold != 1:  # fold 1 keeps the recipe's 1040 and 373
+        config.num_train_imgs = split_size(config.train_source)
+        config.num_eval_imgs = split_size(config.eval_source)
     config.backbone_pretrained_model = str(pretrained)
     config.niters_per_epoch = config.num_train_imgs // config.batch_size + 1
     if smoke_iterations is not None:
@@ -189,6 +202,7 @@ def main(argv=None):
     parser.add_argument("--pretrained", type=Path, default=None,
                         help="MiT-B2 ImageNet weights (default <smmf-root>/pretrained/segformer/mit_b2.pth)")
     parser.add_argument("--seed", type=int, default=12345)
+    parser.add_argument("--fold", type=int, default=1, choices=(1, 2, 3))
     parser.add_argument("--smoke-iterations", type=int, default=None)
     args, forwarded = parser.parse_known_args(argv)
     if args.smoke_iterations is not None and args.smoke_iterations <= 0:
@@ -206,8 +220,8 @@ def main(argv=None):
     check_x_root(x_root, args.x_variant)
 
     config = configure(import_config(smmf_root), data_root, x_root, output, pretrained, args.seed,
-                       args.smoke_iterations)
-    counts = check_files(config.data_setting)
+                       args.smoke_iterations, args.fold)
+    counts = check_files(config.data_setting, args.fold)
     (output / "log").mkdir(parents=True, exist_ok=True)
     if rank == 0:
         record = {
