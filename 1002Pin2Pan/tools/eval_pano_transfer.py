@@ -89,8 +89,11 @@ normalisation are the frozen training ones; only the input images change.
   channel order and resolution recipe. This checks the sampled cache only;
   it does not remove the z-depth/range domain difference.
 
-The raw-depth (RGBD) arm is refused: a Stanford pinhole z-depth byte has no
-ERP equivalent.
+The raw-depth (RGBD) arm (``train_rgbd.py``, x_mode ``rawdepth_uint8_repeat3``) gets the high byte of
+the panorama's own 16-bit depth in all three X channels, as its pinhole cache holds the high byte of the
+pinhole depth. The two are not the same quantity: Stanford stores z-depth for pinhole images and the
+distance to the camera centre for panoramas. The arm is the baseline that feeds each domain's depth as
+the dataset gives it, with no conversion.
 
 An RGB-only checkpoint (``rgb_only.py``, config ``architecture`` set by
 ``train_rgb_only.py``) gets zeros as X, which its network ignores; it needs no
@@ -132,7 +135,8 @@ EXPECTED_CLASSES = [
     "<UNK>", "beam", "board", "bookcase", "ceiling", "chair", "clutter",
     "column", "door", "floor", "sofa", "table", "wall", "window",
 ]
-SUPPORTED_X_MODES = ("rel_plus_v2_1", "hha_frozen_cache")
+RAW_DEPTH_X_MODE = "rawdepth_uint8_repeat3"
+SUPPORTED_X_MODES = ("rel_plus_v2_1", "hha_frozen_cache", RAW_DEPTH_X_MODE)
 # Horizon band +-25: fully seen by the level crops of eval_pano_crops.py at the training FOV.
 ELEVATION_BAND_EDGES_DEG = (90, 60, 25, 0, -25, -60, -90)
 # SPan8 benchmark classes (Trans4PASS+ stanford2d3d_pan8.py maps the other 5 to ignore).
@@ -268,6 +272,11 @@ def write_elevation_bands(output, band_confusion, metrics_from_confusion, class_
     return summary
 
 
+def raw_depth_high8(raw_depth):
+    """The RGB+D arm's X: the high byte of the 16-bit depth (steps of 0.5 m; 255 = no depth), in three channels."""
+    return np.repeat((raw_depth >> 8).astype(np.uint8)[:, :, None], 3, axis=2)
+
+
 def open_x_cache(root, x_mode, relplus_variant):
     """A folder that keeps each panorama's REL+ encoding, so it is computed once and read afterwards.
 
@@ -346,6 +355,8 @@ def load_sample(sample, size, lookup, frozen, x_mode, hha_recipe=None, label_siz
         if variant in NATIVE_RESIZES:
             modal_x = resize_native_hha(modal_x, (height, width), variant)
         modal_x = np.ascontiguousarray(modal_x[:, :, hha_recipe["channel_order"]])
+    elif x_mode == RAW_DEPTH_X_MODE:
+        modal_x = raw_depth_high8(cv2.resize(raw_depth, (width, height), interpolation=cv2.INTER_NEAREST))
     else:
         raise ValueError("unsupported panorama x_mode: " + str(x_mode))
 
@@ -1486,6 +1497,11 @@ def main():
         "the poles of the sphere turned 90 deg; 384 at 1024 x 2048 and 768 at 2048 x 4096 keep the "
         "panorama's pixel density".format(POLAR_CAP_FOV_DEG),
     )
+    parser.add_argument(
+        "--save-predictions", type=Path, default=None, metavar="DIR",
+        help="also write each panorama's predicted class indices to DIR/<area>/<id>.png (8-bit, evaluation size), "
+        "for qualitative figures",
+    )
     parser.add_argument("--limit", type=int, default=None, help="smoke runs only")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--hha-cache-report", type=Path, default=None)
@@ -1870,6 +1886,11 @@ def main():
                 gate_counts[row][choice] += 1
             network.gate_log.clear()
         prediction = predict_classes(logits, channels)[0].cpu().numpy().astype(np.uint8)
+        if args.save_predictions is not None:
+            saved = args.save_predictions / (sample["sample_id"] + ".png")
+            saved.parent.mkdir(parents=True, exist_ok=True)
+            if not cv2.imwrite(str(saved), prediction):
+                raise OSError("could not write {}".format(saved))
         hist, _, _ = frozen["hist_info"](config.num_classes, prediction, label)
         confusion += hist.astype(np.int64)
         bands = elevation_band_confusions(config.num_classes, prediction, label, frozen["hist_info"])
@@ -1896,6 +1917,8 @@ def main():
         "architecture": config.get("architecture"),
         "panorama_x_input": (
             "none: the RGB-only network ignores X" if rgb_only
+            else "high byte of the nearest-resized 16-bit depth, copied into all three channels"
+            if config.x_mode == RAW_DEPTH_X_MODE
             else "ERP getREL ({}) on nearest-resized depth{}".format(
                 rv.describe(relplus_variant),
                 "" if single_channel is None else ", {} only, copied into all three channels".format(single_channel),

@@ -353,3 +353,94 @@ def test_original_model_matches_the_checkpoint_keys(smmf, tmp_path, monkeypatch)
         out = network(torch.zeros(1, 3, 96, 64), torch.zeros(1, 3, 96, 64), 0)
     assert out.shape == (1, 13, 96, 64) and len(gate_log) == 1
     assert (tmp_path / "gate_selection.txt").read_text() == "Grid0:tensor([{}])\n".format(gate_log[0])
+
+
+def test_sliding_plan_is_the_original_window_grid():
+    (z,) = eg.sliding_plan(2048, 4096, 2 / 3)
+    assert z["rows"] == [0, 720, 968]
+    assert z["columns"] == [0, 720, 1440, 2160, 2880, 3016]  # nothing wraps across the seam
+    assert z["keep"].all()
+
+
+def test_smmfv2_plan_is_the_petal_layout_of_the_pinhole_runs():
+    (z,) = eg.smmfv2_plan(2048, 4096)
+    gores = z["gores"]
+    assert (gores["rows"], gores["columns"]) == (890, 590) and z["crop"] == (445, 295)
+    assert z["rows"] == [248, 910] and len(z["columns"]) == 7 and len(gores["labels"]) == 14
+    assert eg.row_runs(z["keep"]) == [[248, 1800]]
+
+
+def bare_segmentor(smmf):
+    config = smmf["config"]
+    eg.configure(config, 2 / 3)
+    segmentor = smmf["Evaluator"].__new__(smmf["Evaluator"])
+    segmentor.class_num = 13
+    segmentor.norm_mean = segmentor.norm_mean_x = config.norm_mean
+    segmentor.norm_std = segmentor.norm_std_x = config.norm_std
+    return config, segmentor
+
+
+def test_original_sliding_pass_sums_its_windows_without_wrapping(smmf, monkeypatch):
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(torch.Tensor, "cuda", lambda self, *args, **kwargs: self)
+    weights = np.random.default_rng(1).normal(size=(6, 13))
+
+    def logits(rgb, modal_x):  # pixelwise, (h, w, 13)
+        return np.concatenate([rgb, modal_x], axis=2) @ weights
+
+    gate_log = []
+
+    def network(segmentor, input_data, input_modal_x, lat, device):
+        gate_log.append(len(gate_log) % 5)
+        chw = logits(input_data.transpose(1, 2, 0), input_modal_x.transpose(1, 2, 0))
+        return torch.from_numpy(np.exp(chw).transpose(2, 0, 1).astype(np.float32))
+
+    config, segmentor = bare_segmentor(smmf)
+    monkeypatch.setattr(smmf["Evaluator"], "val_func_process_rgbX", network)
+    (z,) = plan = eg.sliding_plan(64, 128, 2 / 3, crop=(32, 32))
+    rng = np.random.default_rng(2)
+    image = rng.integers(0, 256, (64, 128, 3), dtype=np.uint8)
+    modal_x = rng.integers(0, 256, (64, 128, 3), dtype=np.uint8)
+    lat = np.cos(np.linspace(-1.5, 1.5, 64))[:, None].repeat(128, 1)
+    counts = [np.zeros((len(z["rows"]), 5), dtype=np.int64)]
+    fused = eg.fused_scores(segmentor, config, plan, image, modal_x, lat, "cpu", gate_log, counts)
+
+    count = np.zeros((64, 128))
+    for row in z["rows"]:
+        for column in z["columns"]:
+            count[row:row + 32, column:column + 32] += 1
+    assert count.min() >= 1 and z["columns"][-1] + 32 == 128
+    expected = count[:, :, None] * np.exp(logits(normalized(image), normalized(modal_x)))
+    np.testing.assert_allclose(fused, expected, rtol=1e-5)
+    assert counts[0].sum() == len(z["rows"]) * len(z["columns"])
+
+
+def test_smmfv2_reads_every_petal_back_and_gates_each_one(smmf):
+    torch = pytest.importorskip("torch")
+    import eval_pano_transfer as ept
+
+    weights = torch.from_numpy(np.random.default_rng(1).normal(size=(6, 13)).astype(np.float32))
+    gate_log, sizes = [], []
+
+    class PixelwiseNet(torch.nn.Module):
+        def forward(self, rgb, modal_x, index):
+            gate_log.append(index % 5)
+            sizes.append(tuple(rgb.shape))
+            return torch.einsum("bchw,ck->bkhw", torch.cat([rgb, modal_x], 1), weights)
+
+    config, segmentor = bare_segmentor(smmf)
+    segmentor.val_func = ept.input_pool_network(PixelwiseNet(), *eg.SMMFV2["pool"])
+    (z,) = plan = eg.smmfv2_plan(2048, 4096)
+    rows, columns = np.meshgrid(np.linspace(0, 1, 4096), np.linspace(0, 1, 2048))
+    image = (255 * np.stack([rows, columns, rows * columns], -1)).round().astype(np.uint8)  # smooth
+    image[:, :8] = image[:, -8:] = 128  # no jump at the seam
+    modal_x = image[:, :, ::-1].copy()
+    lat = np.cos(np.linspace(-1.5, 1.5, 2048))[:, None].repeat(4096, 1)
+    counts = [np.zeros((2, 5), dtype=np.int64)]
+    fused = eg.fused_scores(segmentor, config, plan, image, modal_x, lat, "cpu", gate_log, counts)
+
+    assert sizes == [(1, 3, 445, 295)] * 14 and counts[0].sum(1).tolist() == [7, 7]
+    assert not fused[~z["keep"]].any()
+    direct = (np.concatenate([normalized(image), normalized(modal_x)], 2) @ weights.numpy().astype(np.float64))
+    inside = z["keep"]
+    assert (fused[inside].argmax(2) == direct[inside].argmax(2)).mean() > 0.99

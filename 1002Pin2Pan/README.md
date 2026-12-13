@@ -85,6 +85,8 @@ done
 
 评估已训练的门控 SMMF 权重（Pano_MA_Seg 的 `gate_mit_b2` + MLPDecoder，13 类，在全景 fold 1 上有监督训练）。读数据、建模型、严格加载权重、门控和 SMMF 窗口融合（`Evaluator.scale_process_rgbX_smmf`：环形填充、各窗口 exp(logits) 相加、两端相加）全部调用 `--smmf-root` 下的原始代码；本脚本只设置其 config 的评估字段（当前 config.py 选的是 Matterport），按区调用该融合并计分。默认是 SMMF 原布局（1080² 窗口、步长比 2/3、行起点 0/484/968、两侧环形填充 652）。`--polar-scale S`：中间行以外的各行改在缩小 S 倍的全景上运行（RGB、X、纬度均用 INTER_LINEAR，与原多尺度路径相同；窗口、填充和行起点同比缩小），融合后放大回原尺寸，只预测中间行以外的行；中间行仍在原尺寸上运行，是其覆盖各行的唯一来源。`--middle-height H` 把中间行窗口改为 H 行高、居中。`--whole-scale S` 把所有行都放在缩小 S 倍的全景上（对照）。`backbone.Gate` 上的前向钩子按区、按窗口行统计门控选择。输出 `metrics.json`（SMMF 自己的 13 类指标、各区窗口位置、门控计数、权重 SHA-256、原始源码文件的 SHA-256）、`elevation_band_confusion.npy`（13 类 argmax）和 `elevation_band_confusion_8pred.npy`（只在 8 个 SPan8 类中取 argmax）。原始前向会把 gate_selection.txt 和 gate_weights.txt 追加到工作目录，因此推理时工作目录为 `--output`。需要原始工程的 Python 环境（easydict、thop、timm、numba）。
 
+`--inference sliding`：不用 SMMF，调用原始的滑窗评估（`Evaluator.scale_process_rgbX`：1080² 窗口、步长 720、不跨接缝环绕，3×6 个窗口）。`--inference smmfv2`：SMMFv2（与针孔模型上的 `--erp-gores 7 --erp-gore-hemispheres 10 --input-pool avg avg --erp-tile-black-cut 248 1800` 相同）：14 个 890×590 的等面积花瓣，2×2 池化到 445×295，每个花瓣单独前向（门控按花瓣决定），覆盖同一像素的花瓣取 exp(logits) 平均；第 248–1800 行以外没有预测，所以只报告去掉黑色 RGB 像素后的分数。每次运行都另存去掉黑色 RGB 像素的混淆矩阵（`elevation_band_confusion_nonblack.npy`、`elevation_band_confusion_8pred_nonblack.npy`）和 `mIoU_13_nonblack_percent`。`tools/ablation_three_fold.py` 把 `<arm>_<inference>_fold<F>` 各次运行汇总成三折表（每折分数及三折平均）。
+
 ### 针孔评估 `tools/eval_pinhole.py`
 
 冻结启动器（`evaluation/run_evaluation.py`）只接受 2026-09-20 的两个第 200 轮检查点。本工具对任意配置和检查点（其他种子、REL+ 3.x、`train_pin2pan.py` 的适配检查点）运行同一个冻结全测试集评估器 `tools/eval_rel_plus_v2_3_full.py`（HHA 臂套用冻结的 `evaluation/input_adapter.py`），测试集仍是区域 5 的 17,593 张针孔图。不加 `--eight-class-predictions` 时计算与冻结评估相同，同一检查点的混淆矩阵应与冻结结果一致；加上后 argmax 只在 SPan8 的 8 类中取，与全景评估的同名参数相同。
@@ -351,6 +353,12 @@ python3 1002Pin2Pan/tools/eval_pano_transfer.py --eight-class-predictions \
   --checkpoint <输出目录>/rgb_only_s12345/checkpoints/epoch-200.pth \
   --output <评估目录>/rgb_only_s12345_pano_8pred
 ```
+
+### RGB+D 基线 `tools/train_rgbd.py`
+
+用 HHA 臂的配方和数据训练原始 CMX，X 换成 9 月三臂实验的 uint8 单通道深度缓存（16 位深度的高字节），由冻结 loader 的 `rawdepth_uint8_repeat3` 模式复制成三通道；只改 X 输入、臂名和输出路径。`eval_pinhole.py` 和 `eval_pano_transfer.py` 从 `resolved_config.json` 读取该模式；全景上 X 是全景自身 16 位深度的高字节（`raw_depth_high8`）。注意两者不是同一个量：Stanford 的针孔深度是 z-depth，全景深度是到相机中心的距离；这个基线就是不做任何换算、直接使用数据集给出的深度。
+
+`eval_pano_transfer.py --save-predictions DIR` 另把每张全景的预测类别索引写到 `DIR/<area>/<id>.png`，用于定性图。
 
 ## 8. 门控 REL+ `tools/gated_relplus.py`、`tools/train_gated_relplus.py`
 

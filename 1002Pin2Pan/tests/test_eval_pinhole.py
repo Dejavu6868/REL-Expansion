@@ -98,7 +98,7 @@ class _TinyDataset:
         return self.items[index]
 
 
-@pytest.mark.parametrize("arm", ["hha", "relplus"])
+@pytest.mark.parametrize("arm", ["hha", "relplus", "rgbd"])
 def test_runs_the_frozen_evaluator_end_to_end(monkeypatch, tmp_path, arm):
     torch = pytest.importorskip("torch")
     frozen, core = _frozen()
@@ -115,9 +115,12 @@ def test_runs_the_frozen_evaluator_end_to_end(monkeypatch, tmp_path, arm):
                         lambda config, split: {"x_mode": config.x_mode})
     monkeypatch.setattr(dataset_module, "RGBXDataset", _TinyDataset)
 
-    config = json.loads(
-        (ep.DEFAULT_SOURCE_ROOT.parents[3] / "configs" / (arm + ".json")).read_text(encoding="utf-8")
-    )
+    config = json.loads((ep.DEFAULT_SOURCE_ROOT.parents[3] / "configs" / (
+        "relplus.json" if arm == "relplus" else "hha.json")).read_text(encoding="utf-8"))
+    if arm == "rgbd":  # the config train_rgbd.py writes
+        import train_rgbd
+
+        config = train_rgbd.rgbd_config(config, tmp_path / "depth", tmp_path / "run", ep.DEFAULT_SOURCE_ROOT)
     config.update(num_eval_imgs=3, num_workers=0, eval_crop_size=[64, 64],
                   x_root_folder=str(tmp_path / "cache" / "x"))
     config_path = tmp_path / (arm + ".json")
@@ -152,8 +155,8 @@ def test_runs_the_frozen_evaluator_end_to_end(monkeypatch, tmp_path, arm):
     assert eight["classes_8"] == ep.eight_class_metrics(eight["confusion"], CHANNELS)
     assert plain["classes_8"]["predicted_as_other_classes_percent"] == pytest.approx(100.0)
     assert eight["classes_8"]["predicted_as_other_classes_percent"] == 0.0
-    assert (arm == "hha") == (eight["hha_input_adapter"] is not None)
-    assert eight["relplus_cache_variant"] == (None if arm == "hha" else "v2_1")
+    assert (arm != "relplus") == (eight["hha_input_adapter"] is not None)
+    assert eight["relplus_cache_variant"] == (None if arm != "relplus" else "v2_1")
 
     monkeypatch.setattr(sys, "argv", [
         "eval_pinhole.py", "--config", str(config_path), "--checkpoint", str(checkpoint),
