@@ -255,6 +255,8 @@ def test_gate_rows_follow_the_predictors_feed_order():
     assert ev.gate_rows(windows, {"scale": 0.5}) == ["row 0 (x0.5)"] * 7 + ["row 968 (x0.5)"] * 7 + ["row 484"] * 7
     assert ev.gate_rows(windows, {"scale": 0.5, "strip_wrap_pad": 128}) == [
         "row 0 (x0.5 strip)", "row 968 (x0.5 strip)"] + ["row 484"] * 7
+    assert ev.gate_rows(windows, {"scale": 1, "strip_wrap_pad": None, "squeeze": True}) == [
+        "row 0 (x1 squeezed)", "row 968 (x1 squeezed)"] + ["row 484"] * 7
 
 
 def test_trains_and_evaluates_end_to_end(frozen, monkeypatch, tmp_path):
@@ -326,11 +328,30 @@ def test_trains_and_evaluates_end_to_end(frozen, monkeypatch, tmp_path):
     p47 = smmf + ["--erp-tile-polar-scale", "0.5"]
     sliding = ["--erp-tile-size", "136", "136", "--erp-tile-sliding-stride", "90", "--erp-tile-exp-sum"]
     for name, extra in (("whole", []), ("smmf", smmf), ("p47", p47), ("p47strips", p47 + ["--erp-tile-polar-strips"]),
-                        ("sliding", sliding), ("patches", smmf + ["--erp-tile-pole-patches", "136"])):
+                        ("sliding", sliding), ("patches", smmf + ["--erp-tile-pole-patches", "136"]),
+                        ("views", ["--sphere-views", "136", "--erp-tile-exp-sum"]),
+                        ("pooled", smmf + ["--input-pool", "avg", "avg"]),
+                        ("pooledpatches", smmf + ["--erp-tile-pole-patches", "136", "--input-pool", "avg", "avg"]),
+                        ("pooledzones", smmf + ["--erp-tile-polar-scale", "1", "--input-pool", "avg", "avg"]),
+                        ("pooledsqueeze", smmf + ["--erp-tile-polar-scale", "1", "--erp-tile-polar-squeeze",
+                                                  "--input-pool", "avg", "avg"]),
+                        ("tileviews", smmf + ["--sphere-views", "136"]),
+                        ("pooledtileviews", smmf + ["--sphere-views", "136", "--input-pool", "avg", "avg"]),
+                        ("pooledmiddleviews", smmf + ["--sphere-views", "136", "--sphere-views-middle-row",
+                                                      "--input-pool", "avg", "avg"]),
+                        ("pooledpoleviews", smmf + ["--sphere-views", "136", "--sphere-views-poles",
+                                                    "--input-pool", "avg", "avg"]),
+                        ("gores", ["--erp-gores", "3", "--erp-tile-exp-sum"]),  # 256 x 176 gores
+                        ("pooledpetals", ["--erp-gores", "3", "--erp-gore-hemispheres", "10", "--erp-gore-fill",
+                                          "petal", "--input-pool", "avg", "avg", "--erp-tile-exp-sum"]),
+                        ("pooledwidepetals", ["--erp-gores", "3", "--erp-gore-hemispheres", "10", "--erp-gore-columns",
+                                              "200", "--input-pool", "avg", "avg", "--erp-tile-exp-sum"])):
         result = run([str(TOOLS / "eval_pano_transfer.py")] + common + extra + ["--output", str(tmp_path / name)])
         assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-3000:]
     counts = {name: json.loads((tmp_path / name / "metrics.json").read_text())["gate_counts_per_window_row"]
-              for name in ("whole", "smmf", "p47", "p47strips", "sliding", "patches")}
+              for name in ("whole", "smmf", "p47", "p47strips", "sliding", "patches", "views", "pooled",
+                           "pooledpatches", "pooledzones", "pooledsqueeze", "tileviews", "pooledtileviews", "pooledmiddleviews",
+                           "pooledpoleviews", "gores", "pooledpetals", "pooledwidepetals")}
     assert {row: sum(c) for row, c in counts["whole"].items()} == {"whole": 2}
     assert {row: sum(c) for row, c in counts["smmf"].items()} == {"row 0": 14, "row 60": 14, "row 120": 14}
     assert {row: sum(c) for row, c in counts["p47"].items()} == {"row 0 (x0.5)": 14, "row 120 (x0.5)": 14,
@@ -342,10 +363,113 @@ def test_trains_and_evaluates_end_to_end(frozen, monkeypatch, tmp_path):
     assert {row: sum(c) for row, c in counts["sliding"].items()} == {"row 0": 12, "row 90": 12, "row 120": 12}
     assert {row: sum(c) for row, c in counts["patches"].items()} == {"north patch": 2, "south patch": 2, "row 60": 14}
     assert counts["patches"]["row 60"] == counts["smmf"]["row 60"]
+    assert {row: sum(c) for row, c in counts["views"].items()} == {"pitch 0": 16, "pitch 45": 12, "pitch -45": 12,
+                                                                 "pitch 80": 2, "pitch -80": 2}
+    assert {row: sum(c) for row, c in counts["pooled"].items()} == {"row 0": 14, "row 60": 14, "row 120": 14}
+    assert {row: sum(c) for row, c in counts["pooledpatches"].items()} == {"north patch": 2, "south patch": 2,
+                                                                        "row 60": 14}
+    assert {row: sum(c) for row, c in counts["pooledzones"].items()} == {"row 0 (x1)": 14, "row 120 (x1)": 14,
+                                                                      "row 60": 14}
+    assert counts["pooledpatches"]["row 60"] == counts["pooledzones"]["row 60"] == counts["pooled"]["row 60"]
+    assert {row: sum(c) for row, c in counts["pooledsqueeze"].items()} == {"row 0 (x1 squeezed)": 2,
+                                                                        "row 120 (x1 squeezed)": 2, "row 60": 14}
+    assert counts["pooledsqueeze"]["row 60"] == counts["pooledzones"]["row 60"]
+    for name in ("tileviews", "pooledtileviews", "pooledmiddleviews"):  # one view or tile per SMMF window
+        assert {row: sum(c) for row, c in counts[name].items()} == {"row 0": 14, "row 60": 14, "row 120": 14}
+    for row in ("row 0", "row 120"):  # the same pooled ERP tiles in the polar rows
+        assert counts["pooledmiddleviews"][row] == counts["pooled"][row]
+    assert {row: sum(c) for row, c in counts["pooledpoleviews"].items()} == {"row 60": 14, "north view": 2,
+                                                                          "south view": 2}
+    assert {row: sum(c) for row, c in counts["gores"].items()} == {"gore": 6}
+    assert {row: sum(c) for row, c in counts["pooledpetals"].items()} == {"north petal": 6, "south petal": 6}
+    petals = json.loads((tmp_path / "pooledpetals" / "metrics.json").read_text())
+    assert petals["erp_gores"]["gore_size"] == [142, 176] and petals["input_pool"]["network_gore_size"] == [71, 88]
+    assert {row: sum(c) for row, c in counts["pooledwidepetals"].items()} == {"north petal": 6, "south petal": 6}
+    wide = json.loads((tmp_path / "pooledwidepetals" / "metrics.json").read_text())
+    assert wide["erp_gores"]["gore_size"] == [142, 200] and wide["input_pool"]["network_gore_size"] == [71, 100]
+    assert wide["erp_gores"]["smallest_columns"] == petals["erp_gores"]["smallest_columns"] == 176
 
     refused = run([str(TOOLS / "eval_pano_transfer.py")] + common + ["--polar-strips", "8", "--output",
                                                                       str(tmp_path / "strips")])
     assert refused.returncode != 0 and "whole pass or ERP tiles" in refused.stderr
+
+    # black cut: 2 x 7 with the first row starting at row 8 and the last ending at row 248, on a copy of the
+    # panoramas whose RGB is black outside those rows; on the originals (no black RGB) the run must refuse
+    cut = ["--erp-tiles", "2", "7", "--erp-tile-size", "136", "136", "--erp-tile-column-stride", "90",
+           "--erp-tile-column-offset", "-54", "--erp-tile-exp-sum", "--ignore-black-rgb", "--erp-tile-black-cut",
+           "8", "248"]
+    import shutil
+    shutil.copytree(tmp_path / "s2d", tmp_path / "s2d_black")
+    for path in (tmp_path / "s2d_black" / "area_5a" / "pano" / "rgb").glob("*_rgb.png"):
+        image = cv2.imread(str(path))
+        image[:8] = image[248:] = 0
+        cv2.imwrite(str(path), image)
+    black = [value if value != str(tmp_path / "s2d") else str(tmp_path / "s2d_black") for value in common]
+    result = run([str(TOOLS / "eval_pano_transfer.py")] + black + cut + ["--output", str(tmp_path / "blackcut")])
+    assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-3000:]
+    metrics = json.loads((tmp_path / "blackcut" / "metrics.json").read_text())
+    assert {row: sum(c) for row, c in metrics["gate_counts_per_window_row"].items()} == {"row 0": 14, "row 120": 14}
+    assert metrics["black_cut"]["rows"] == [8, 248] and metrics["black_cut"]["first_row_tile_size"] == [128, 136]
+    assert metrics["black_cut"]["last_row_tile_size"] == [128, 136] and metrics["ignore_black_rgb"] is True
+    # sectors: one row of 7 full-height tiles, pooled, cut to the same rows
+    sectors = ["--erp-tiles", "1", "7", "--erp-tile-size", "256", "136", "--erp-tile-column-stride", "90",
+               "--erp-tile-column-offset", "-54", "--erp-tile-exp-sum", "--input-pool", "avg", "avg",
+               "--ignore-black-rgb", "--erp-tile-black-cut", "8", "248"]
+    result = run([str(TOOLS / "eval_pano_transfer.py")] + black + sectors + ["--output", str(tmp_path / "sectorcut")])
+    assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-3000:]
+    metrics = json.loads((tmp_path / "sectorcut" / "metrics.json").read_text())
+    assert {row: sum(c) for row, c in metrics["gate_counts_per_window_row"].items()} == {"row 0": 14}
+    assert metrics["black_cut"]["first_row_tile_size"] == metrics["black_cut"]["last_row_tile_size"] == [240, 136]
+    # gore petals, pooled, cut to the same rows: 134 of their 142 rows are left
+    petals = ["--erp-gores", "3", "--erp-gore-hemispheres", "10", "--erp-tile-exp-sum", "--input-pool", "avg", "avg",
+              "--ignore-black-rgb", "--erp-tile-black-cut", "8", "248"]
+    result = run([str(TOOLS / "eval_pano_transfer.py")] + black + petals + ["--output", str(tmp_path / "petalcut")])
+    assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-3000:]
+    metrics = json.loads((tmp_path / "petalcut" / "metrics.json").read_text())
+    assert {row: sum(c) for row, c in metrics["gate_counts_per_window_row"].items()} == {"north petal": 6,
+                                                                                         "south petal": 6}
+    assert metrics["erp_gores"]["gore_size"] == [134, 176] and metrics["input_pool"]["network_gore_size"] == [67, 88]
+    assert metrics["erp_gores"]["gore_row_starts"] == [8] * 3 + [114] * 3 and metrics["black_cut"]["rows"] == [8, 248]
+    assert metrics["erp_gores"]["stitch"] is None and not (tmp_path / "petalcut" / "stitch_band_confusion.npy").exists()
+    # the same run scored under five stitch rules: the first, "all", is the run above
+    rules = ["all", "gore", "gore-cut", "centre:0.5", "edge:0.25"]
+    result = run([str(TOOLS / "eval_pano_transfer.py")] + black + petals + ["--erp-gore-stitch"] + rules
+                 + ["--output", str(tmp_path / "petalstitch")])
+    assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-3000:]
+    stitched = json.loads((tmp_path / "petalstitch" / "metrics.json").read_text())
+    assert stitched["metrics"] == metrics["metrics"] and stitched["elevation_bands"] == metrics["elevation_bands"]
+    assert stitched["gate_counts_per_window_row"] == metrics["gate_counts_per_window_row"]
+    assert stitched["erp_gores"]["stitch"]["rules"] == rules
+    assert stitched["erp_gores"]["stitch"]["metrics"]["all"] == metrics["metrics"]
+    bands = np.load(tmp_path / "petalstitch" / "stitch_band_confusion.npy")
+    assert bands.shape[:2] == (5, 6) and bands.shape[2] == bands.shape[3]
+    assert np.array_equal(bands[0], np.load(tmp_path / "petalstitch" / "elevation_band_confusion.npy"))
+    assert np.array_equal(bands[0], np.load(tmp_path / "petalcut" / "elevation_band_confusion.npy"))
+    assert len({int(rule.sum()) for rule in bands}) == 1  # every rule scores the same pixels
+    refused = run([str(TOOLS / "eval_pano_transfer.py")] + common + cut + ["--output", str(tmp_path / "nocut")])
+    assert refused.returncode != 0 and "outside the black cut are not black RGB" in refused.stderr
+    # the same run with the REL+ encoding cached: computed and written the first time, the same scores
+    cached = petals + ["--x-cache", str(tmp_path / "xcache")]
+    result = run([str(TOOLS / "eval_pano_transfer.py")] + black + cached + ["--output", str(tmp_path / "petalcache")])
+    assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-3000:]
+    first = json.loads((tmp_path / "petalcache" / "metrics.json").read_text())
+    assert first["x_cache"]["encodings_read"] == 0 and first["x_cache"]["encodings_computed_and_written"] == 2
+    assert first["metrics"] == metrics["metrics"] and first["elevation_bands"] == metrics["elevation_bands"]
+    assert metrics["x_cache"] is None and metrics["decoder_fold"] is None and first["decoder_fold"] is None
+    assert sorted(path.name for path in (tmp_path / "xcache" / "256x512" / "area_5a").iterdir()) == ["c.png", "d.png"]
+    # read from the cache, and the decoder folded: the same class everywhere the original decoder was also run
+    result = run([str(TOOLS / "eval_pano_transfer.py")] + black + cached + ["--fold-decoder", "--output",
+                                                                            str(tmp_path / "petalfold")])
+    assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-3000:]
+    folded = json.loads((tmp_path / "petalfold" / "metrics.json").read_text())
+    assert folded["x_cache"]["encodings_read"] == 2 and folded["x_cache"]["encodings_computed_and_written"] == 0
+    check = folded["decoder_fold"]["check_against_the_original_decoder"]
+    assert check["network_inputs_compared"] == 12 and check["positions_with_another_class"] == 0  # 2 x 6 petals
+    assert check["largest_logit_difference"] < 1e-4 < check["largest_logit"]
+    assert folded["gate_counts_per_window_row"] == metrics["gate_counts_per_window_row"]
+    moved = np.abs(np.loadtxt(tmp_path / "petalfold" / "confusion_matrix.csv", delimiter=",")
+                   - np.loadtxt(tmp_path / "petalcut" / "confusion_matrix.csv", delimiter=",")).sum() / 2
+    assert moved <= 5  # of 2 x 240 x 512 pixels: only exact ties may flip
 
 
 def write_launcher(path, network):

@@ -169,7 +169,7 @@ def main():
     config = load_config(args.config)
     channels = eight_class_channels(config.class_names)
     adapter = None
-    if config.x_mode == "hha_frozen_cache":
+    if config.x_mode in ("hha_frozen_cache", "rawdepth_uint8_repeat3"):  # the frozen adapter covers both
         adapter = use_hha_adapter(args.source_root, frozen, core)
     if args.eight_class_predictions:
         core.evaluate_prepared_sample = eight_class_evaluate(core, channels)
